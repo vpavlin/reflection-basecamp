@@ -78,6 +78,10 @@ impl ReflectionCoreModule for Core {
         })
     }
 
+    fn set_chat_address(&mut self, doc_id: String, address: String) -> String {
+        self.with_engine(|e| e.set_chat_address(&doc_id, &address))
+    }
+
     fn settings(&mut self) -> String {
         self.with_engine(|e| Ok(e.settings()))
     }

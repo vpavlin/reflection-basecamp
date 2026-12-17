@@ -90,12 +90,24 @@ impl Settings {
 /// Reflection's ephemeral message (as `reflection-doc` sends it, postcard-encoded): where
 /// someone's cursor is, as Loro cursors that stay on their character as the text changes.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
+///
+/// `Chat` is ours (Reflection itself sends only `Cursor`): the address under which the author can
+/// be reached on Logos Chat, so an app can put the people editing a note into one chat. Postcard
+/// encodes the variant index first, so a reader without `Chat` fails to decode it and drops it, as
+/// reflection-doc does with anything it can't decode. Keep `Cursor` first and add new variants
+/// after `Chat`.
 enum EphemeralData {
     Cursor {
         insert_cursor: Option<loro::cursor::Cursor>,
         selection_bound: Option<loro::cursor::Cursor>,
     },
+    Chat {
+        address: String,
+    },
 }
+
+/// The longest chat address accepted (Logos Chat addresses are 64 hex characters).
+const MAX_CHAT_ADDRESS: usize = 256;
 
 /// How a budget is being spent this epoch.
 #[derive(Clone, Copy, Debug)]
@@ -407,6 +419,27 @@ impl Engine {
         Ok(json!({ "ok": true }))
     }
 
+    /// Our Logos Chat address for a note, sent to the others with the note open; empty stops
+    /// sending it (and tells them). Kept until changed or the module restarts. Their addresses
+    /// come back in `state(doc_id).current.chatAddresses` (author -> address).
+    pub fn set_chat_address(&self, doc_id: &str, address: &str) -> Result<Value, String> {
+        let doc = self.doc(doc_id).ok_or("No such note")?;
+        let address = address.trim().trim_matches('"');
+        if address.len() > MAX_CHAT_ADDRESS || address.chars().any(char::is_control) {
+            return Err("Bad chat address".into());
+        }
+        {
+            let mut own = doc.own_chat.lock().unwrap();
+            if *own == address {
+                return Ok(json!({ "ok": true, "changed": false }));
+            }
+            *own = address.to_owned();
+        }
+        let doc = doc.clone();
+        self.rt.spawn(async move { doc.send_chat_now().await });
+        Ok(json!({ "ok": true, "changed": true }))
+    }
+
     /// Message counters, for the debug panel: what this device sent and received over Logos
     /// Delivery, per RLN epoch and per note.
     pub fn stats(&self) -> Value {
@@ -441,11 +474,13 @@ impl Engine {
     /// our edits; they only send heads while catching up, so this can stay stale), `loroPending`
     /// (received changes wait for an earlier one we never got: the text shown is incomplete).
     fn delivery(&self, doc: &Doc) -> Value {
-        let unpublished = doc.unpublished.load(Ordering::SeqCst) || {
-            let loro = doc.loro.lock().unwrap();
-            Doc::own_counter(&loro) > *doc.published_counter.lock().unwrap()
-                && *doc.published_counter.lock().unwrap() > 0
-        } || doc.publish_scheduled.load(Ordering::SeqCst);
+        let unpublished = doc.unpublished.load(Ordering::SeqCst)
+            || {
+                let loro = doc.loro.lock().unwrap();
+                Doc::own_counter(&loro) > *doc.published_counter.lock().unwrap()
+                    && *doc.published_counter.lock().unwrap() > 0
+            }
+            || doc.publish_scheduled.load(Ordering::SeqCst);
         let topic = doc.hex();
         let stats = self.inner.node().and_then(|node| node.transport_stats());
         let t = stats
@@ -906,6 +941,9 @@ impl Inner {
                 *doc.stream.lock().unwrap() = Some(Arc::new(stream));
                 info!(doc = %doc.hex(), "note subscribed");
                 self.apply_active().await;
+                if !doc.own_chat.lock().unwrap().is_empty() {
+                    doc.clone().send_chat_now().await;
+                }
                 // Changes made before the node was up have not been published yet.
                 if doc.unpublished.swap(false, Ordering::SeqCst) {
                     doc.clone().publish_snapshot().await;
@@ -942,6 +980,10 @@ pub struct Doc {
     last_cursor_sent: Mutex<Option<Instant>>,
     /// Other people's cursors: author -> (timestamp, cursor, selection bound).
     cursors: Mutex<BTreeMap<String, (u64, loro::cursor::Cursor, Option<loro::cursor::Cursor>)>>,
+    /// Our chat address for this note (empty: none), sent to the others (see `EphemeralData`).
+    own_chat: Mutex<String>,
+    /// Other people's chat addresses: author -> (timestamp, address).
+    chats: Mutex<BTreeMap<String, (u64, String)>>,
     online: Mutex<BTreeSet<String>>,
     name: Mutex<String>,
     updated: AtomicU64,
@@ -975,6 +1017,8 @@ impl Doc {
             cursor_scheduled: AtomicBool::new(false),
             last_cursor_sent: Mutex::new(None),
             cursors: Mutex::new(BTreeMap::new()),
+            own_chat: Mutex::new(String::new()),
+            chats: Mutex::new(BTreeMap::new()),
             online: Mutex::new(BTreeSet::new()),
             name: Mutex::new(String::new()),
             updated: AtomicU64::new(0),
@@ -1220,15 +1264,89 @@ impl Doc {
         }
     }
 
-    /// Someone's cursor (an ephemeral message), unless we already have a newer one.
-    fn remote_cursor(&self, author: &str, timestamp: u64, data: &[u8]) {
-        let Ok(EphemeralData::Cursor {
-            insert_cursor,
-            selection_bound,
-        }) = postcard::from_bytes::<EphemeralData>(data)
-        else {
+    /// Send our chat address (empty: "I have none any more"). Nothing is sent before the
+    /// address was ever set.
+    async fn send_chat_now(self: Arc<Self>) {
+        let stream = self.stream.lock().unwrap().clone();
+        let Some(stream) = stream else { return };
+        let address = self.own_chat.lock().unwrap().clone();
+        let data = EphemeralData::Chat { address };
+        let bytes = match postcard::to_allocvec(&data) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                error!("can't encode chat address: {error}");
+                return;
+            }
+        };
+        if let Err(error) = stream.publish_ephemeral(bytes).await {
+            warn!(doc = %self.hex(), "can't send chat address: {error}");
+        }
+    }
+
+    /// Someone joined: tell them our chat address, after a random 0.3–2.3 s so that several
+    /// people answering a newcomer don't all send at once.
+    fn chat_for_newcomer(self: &Arc<Self>) {
+        if self.own_chat.lock().unwrap().is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let doc = self.clone();
+        let jitter = Duration::from_millis(300 + rand::random::<u64>() % 2000);
+        handle.spawn(async move {
+            tokio::time::sleep(jitter).await;
+            doc.send_chat_now().await;
+        });
+    }
+
+    /// An ephemeral message: a cursor or a chat address.
+    fn remote_ephemeral(&self, author: &str, timestamp: u64, data: &[u8]) {
+        match postcard::from_bytes::<EphemeralData>(data) {
+            Ok(EphemeralData::Cursor {
+                insert_cursor,
+                selection_bound,
+            }) => self.remote_cursor(author, timestamp, insert_cursor, selection_bound),
+            Ok(EphemeralData::Chat { address }) => self.remote_chat(author, timestamp, address),
+            Err(_) => {}
+        }
+    }
+
+    /// Someone's chat address, unless we already have a newer one. Empty removes it.
+    fn remote_chat(&self, author: &str, timestamp: u64, address: String) {
+        if address.len() > MAX_CHAT_ADDRESS || address.chars().any(char::is_control) {
+            return;
+        }
+        let mut chats = self.chats.lock().unwrap();
+        if chats.get(author).is_some_and(|(at, _)| *at > timestamp) {
+            return;
+        }
+        if address.is_empty() {
+            chats.remove(author);
+        } else {
+            chats.insert(author.to_owned(), (timestamp, address));
+        }
+    }
+
+    /// Other people's chat addresses: author -> address.
+    fn chat_addresses(&self, me: &str) -> BTreeMap<String, String> {
+        self.chats
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(author, _)| author.as_str() != me)
+            .map(|(author, (_, address))| (author.clone(), address.clone()))
+            .collect()
+    }
+
+    /// Someone's cursor (an ephemeral message), unless we already have a newer one.
+    fn remote_cursor(
+        &self,
+        author: &str,
+        timestamp: u64,
+        insert_cursor: Option<loro::cursor::Cursor>,
+        selection_bound: Option<loro::cursor::Cursor>,
+    ) {
         let mut cursors = self.cursors.lock().unwrap();
         if cursors
             .get(author)
@@ -1298,7 +1416,8 @@ impl Doc {
             // Published as part of a snapshot once the note is subscribed.
             self.unpublished.store(true, Ordering::SeqCst);
             // Unless `subscribe` finished in between and already looked at the flag.
-            if self.stream.lock().unwrap().is_some() && self.unpublished.swap(false, Ordering::SeqCst)
+            if self.stream.lock().unwrap().is_some()
+                && self.unpublished.swap(false, Ordering::SeqCst)
             {
                 self.publish_snapshot().await;
             }
@@ -1415,6 +1534,7 @@ impl Doc {
             "version": self.current_version().to_string(),
             "online": self.others_online(me),
             "cursors": self.cursor_positions(me),
+            "chatAddresses": self.chat_addresses(me),
             "subscribed": self.stream.lock().unwrap().is_some(),
         })
     }
@@ -1434,13 +1554,14 @@ impl TopicSubscription for DocSubscription {
 
     fn ephemeral_bytes_received(&self, author: VerifyingKey, timestamp: u64, data: Vec<u8>) {
         if let Some(doc) = self.doc.upgrade() {
-            doc.remote_cursor(&author.to_hex(), timestamp, &data);
+            doc.remote_ephemeral(&author.to_hex(), timestamp, &data);
         }
     }
 
     fn author_joined(&self, author: VerifyingKey) {
         if let Some(doc) = self.doc.upgrade() {
             doc.online.lock().unwrap().insert(author.to_hex());
+            doc.chat_for_newcomer();
         }
     }
 
@@ -1448,6 +1569,7 @@ impl TopicSubscription for DocSubscription {
         if let Some(doc) = self.doc.upgrade() {
             doc.online.lock().unwrap().remove(&author.to_hex());
             doc.cursors.lock().unwrap().remove(&author.to_hex());
+            doc.chats.lock().unwrap().remove(&author.to_hex());
         }
     }
 
@@ -1596,7 +1718,10 @@ mod tests {
 
         doc.import_remote(&first);
         assert!(doc.loro_pending.lock().unwrap().is_empty());
-        assert_eq!(Doc::text(&doc.loro.lock().unwrap()), "Title\nthe whole text");
+        assert_eq!(
+            Doc::text(&doc.loro.lock().unwrap()),
+            "Title\nthe whole text"
+        );
     }
 
     #[test]
@@ -1824,6 +1949,54 @@ mod tests {
     }
 
     #[test]
+    fn chat_addresses_reach_the_others_and_a_newcomer() {
+        let wait_chat = |d: &Engine, id: &str, author: &Value, want: &str| {
+            let mut seen = Value::Null;
+            for _ in 0..200 {
+                seen = d.state(id)["current"]["chatAddresses"].clone();
+                if seen[author.as_str().unwrap()] == json!(want) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("no chat address {want} for {author}: {seen}");
+        };
+        let a = device(&tempdir("chat-a"));
+        let b = device(&tempdir("chat-b"));
+        let id = a.create("hello").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        b.join(&id).unwrap();
+        wait_for(&b, &id, "hello\n");
+        let a_me = a.state(&id)["me"].clone();
+
+        assert!(a.set_chat_address(&id, "bad\naddress").is_err());
+        assert_eq!(a.set_chat_address(&id, "chat-a").unwrap()["changed"], true);
+        assert_eq!(a.set_chat_address(&id, "chat-a").unwrap()["changed"], false);
+        wait_chat(&b, &id, &a_me, "chat-a");
+
+        // Someone who opens the note later learns it too (A answers the newcomer).
+        let c = device(&tempdir("chat-c"));
+        c.join(&id).unwrap();
+        wait_for(&c, &id, "hello\n");
+        wait_chat(&c, &id, &a_me, "chat-a");
+
+        // Clearing it takes it off the others.
+        a.set_chat_address(&id, "").unwrap();
+        for _ in 0..200 {
+            if b.state(&id)["current"]["chatAddresses"] == json!({}) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "chat address still shown: {}",
+            b.state(&id)["current"]["chatAddresses"]
+        );
+    }
+
+    #[test]
     fn settings_persist_and_apply_the_budget() {
         let dir = tempdir("settings");
         {
@@ -1907,5 +2080,55 @@ mod tests {
     fn names_drop_heading_marks() {
         assert_eq!(name_of("\n## Plan for May\nbody"), "Plan for May");
         assert_eq!(name_of("#\n# \nTitle"), "Title");
+    }
+
+    /// Reflection's own enum (reflection-doc), which knows only `Cursor`.
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    enum ReflectionEphemeral {
+        Cursor {
+            insert_cursor: Option<loro::cursor::Cursor>,
+            selection_bound: Option<loro::cursor::Cursor>,
+        },
+    }
+
+    #[test]
+    fn a_chat_address_is_dropped_by_reflection_and_cursors_still_decode() {
+        let chat = postcard::to_allocvec(&EphemeralData::Chat {
+            address: "ab".repeat(32),
+        })
+        .unwrap();
+        assert!(postcard::from_bytes::<ReflectionEphemeral>(&chat).is_err());
+        let cursor = postcard::to_allocvec(&EphemeralData::Cursor {
+            insert_cursor: None,
+            selection_bound: None,
+        })
+        .unwrap();
+        assert!(postcard::from_bytes::<ReflectionEphemeral>(&cursor).is_ok());
+    }
+
+    #[test]
+    fn chat_addresses_keep_the_newest_and_empty_removes() {
+        let doc = Doc::new([7; 32]);
+        let send = |doc: &Doc, author: &str, at: u64, address: &str| {
+            let bytes = postcard::to_allocvec(&EphemeralData::Chat {
+                address: address.to_owned(),
+            })
+            .unwrap();
+            doc.remote_ephemeral(author, at, &bytes);
+        };
+        send(&doc, "bob", 10, "addr-1");
+        send(&doc, "bob", 5, "older");
+        send(&doc, "me", 10, "mine");
+        let seen = doc.chat_addresses("me");
+        assert_eq!(seen.get("bob").map(String::as_str), Some("addr-1"));
+        assert!(!seen.contains_key("me"));
+        send(&doc, "bob", 20, "addr-2");
+        assert_eq!(doc.chat_addresses("me")["bob"], "addr-2");
+        send(&doc, "bob", 30, "bad\naddress");
+        assert_eq!(doc.chat_addresses("me")["bob"], "addr-2");
+        send(&doc, "bob", 40, "");
+        assert!(doc.chat_addresses("me").is_empty());
+        assert_eq!(doc.detail("me")["chatAddresses"], serde_json::json!({}));
     }
 }

@@ -36,6 +36,11 @@ pub trait ReflectionCoreModule: Send + 'static {
     /// note, with the budget the engine plans for.
     fn stats(&mut self) -> String;
 
+    /// This device's Logos Chat address for a note (`""` to stop): sent to the others while the
+    /// note is open, and to each newcomer. Theirs come back in `state(doc_id)` as
+    /// `current.chatAddresses`, an object author -> address (authors as in `current.online`).
+    fn set_chat_address(&mut self, doc_id: String, address: String) -> String;
+
     /// Where the user's cursor is: UTF-16 offsets `position` and selection `anchor` into the
     /// text of `base_version`. Sent to the others only if cursor sharing is on.
     fn set_cursor(
