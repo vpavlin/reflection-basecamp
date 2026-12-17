@@ -108,6 +108,8 @@ enum EphemeralData {
 
 /// The longest chat address accepted (Logos Chat addresses are 64 hex characters).
 const MAX_CHAT_ADDRESS: usize = 256;
+/// The least time between two sends of an unchanged chat address.
+const CHAT_RESEND_MIN: Duration = Duration::from_secs(10);
 
 /// How a budget is being spent this epoch.
 #[derive(Clone, Copy, Debug)]
@@ -422,22 +424,35 @@ impl Engine {
     /// Our Logos Chat address for a note, sent to the others with the note open; empty stops
     /// sending it (and tells them). Kept until changed or the module restarts. Their addresses
     /// come back in `state(doc_id).current.chatAddresses` (author -> address).
+    ///
+    /// Calling it again with the same address sends it again (at most every
+    /// `CHAT_RESEND_MIN`), so an app can re-announce it now and then: an ephemeral message
+    /// that someone missed is not sent again otherwise.
     pub fn set_chat_address(&self, doc_id: &str, address: &str) -> Result<Value, String> {
         let doc = self.doc(doc_id).ok_or("No such note")?;
         let address = address.trim().trim_matches('"');
         if address.len() > MAX_CHAT_ADDRESS || address.chars().any(char::is_control) {
             return Err("Bad chat address".into());
         }
-        {
+        let changed = {
             let mut own = doc.own_chat.lock().unwrap();
-            if *own == address {
-                return Ok(json!({ "ok": true, "changed": false }));
-            }
+            let changed = *own != address;
             *own = address.to_owned();
+            changed
+        };
+        let sent = {
+            let mut last = doc.last_chat_send.lock().unwrap();
+            let due = changed || last.is_none_or(|at| at.elapsed() >= CHAT_RESEND_MIN);
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        if sent && !(address.is_empty() && !changed) {
+            let doc = doc.clone();
+            self.rt.spawn(async move { doc.send_chat_now().await });
         }
-        let doc = doc.clone();
-        self.rt.spawn(async move { doc.send_chat_now().await });
-        Ok(json!({ "ok": true, "changed": true }))
+        Ok(json!({ "ok": true, "changed": changed, "sent": sent }))
     }
 
     /// Message counters, for the debug panel: what this device sent and received over Logos
@@ -982,6 +997,7 @@ pub struct Doc {
     cursors: Mutex<BTreeMap<String, (u64, loro::cursor::Cursor, Option<loro::cursor::Cursor>)>>,
     /// Our chat address for this note (empty: none), sent to the others (see `EphemeralData`).
     own_chat: Mutex<String>,
+    last_chat_send: Mutex<Option<Instant>>,
     /// Other people's chat addresses: author -> (timestamp, address).
     chats: Mutex<BTreeMap<String, (u64, String)>>,
     online: Mutex<BTreeSet<String>>,
@@ -1018,6 +1034,7 @@ impl Doc {
             last_cursor_sent: Mutex::new(None),
             cursors: Mutex::new(BTreeMap::new()),
             own_chat: Mutex::new(String::new()),
+            last_chat_send: Mutex::new(None),
             chats: Mutex::new(BTreeMap::new()),
             online: Mutex::new(BTreeSet::new()),
             name: Mutex::new(String::new()),
@@ -1569,7 +1586,9 @@ impl TopicSubscription for DocSubscription {
         if let Some(doc) = self.doc.upgrade() {
             doc.online.lock().unwrap().remove(&author.to_hex());
             doc.cursors.lock().unwrap().remove(&author.to_hex());
-            doc.chats.lock().unwrap().remove(&author.to_hex());
+            // The chat address stays: presence comes and goes (a missed heartbeat, a restart),
+            // and the address is only sent again when its owner sets it or someone joins.
+            // `online` says who is here; an empty address still removes it.
         }
     }
 
@@ -1973,8 +1992,15 @@ mod tests {
 
         assert!(a.set_chat_address(&id, "bad\naddress").is_err());
         assert_eq!(a.set_chat_address(&id, "chat-a").unwrap()["changed"], true);
-        assert_eq!(a.set_chat_address(&id, "chat-a").unwrap()["changed"], false);
+        // The same address again is not a change, and is not sent again so soon.
+        let again = a.set_chat_address(&id, "chat-a").unwrap();
+        assert_eq!(again["changed"], false);
+        assert_eq!(again["sent"], false);
         wait_chat(&b, &id, &a_me, "chat-a");
+        // Once the throttle has passed, the unchanged address is sent again.
+        *a.doc(&id).unwrap().last_chat_send.lock().unwrap() =
+            Some(Instant::now() - CHAT_RESEND_MIN);
+        assert_eq!(a.set_chat_address(&id, "chat-a").unwrap()["sent"], true);
 
         // Someone who opens the note later learns it too (A answers the newcomer).
         let c = device(&tempdir("chat-c"));

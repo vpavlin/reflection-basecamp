@@ -38,7 +38,10 @@ pub trait ReflectionCoreModule: Send + 'static {
 
     /// This device's Logos Chat address for a note (`""` to stop): sent to the others while the
     /// note is open, and to each newcomer. Theirs come back in `state(doc_id)` as
-    /// `current.chatAddresses`, an object author -> address (authors as in `current.online`).
+    /// `current.chatAddresses`, an object author -> address (authors as in `current.online`;
+    /// an address stays after its author goes offline, so read it together with `online`).
+    /// Setting the same address again re-sends it, at most every 10 s. Returns
+    /// `{ok, changed, sent}`.
     fn set_chat_address(&mut self, doc_id: String, address: String) -> String;
 
     /// Where the user's cursor is: UTF-16 offsets `position` and selection `anchor` into the
